@@ -1,8 +1,10 @@
 #include <algorithm>
 #include <cassert>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <fstream>
+#include <iomanip>
 #include <iostream>
 #include <limits>
 #include <map>
@@ -12,6 +14,7 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
+#include <random>
 #include "include/json.hpp"
 
 using tensor=std::vector<float>;
@@ -23,11 +26,14 @@ using std::string;
 using std::unordered_map;
 using std::vector;
 
+constexpr int NUM_LAYERS = 12;
 constexpr int EMBEDDING_DIMENSION = 768;
 constexpr int NUM_HEADS = 12;
 constexpr int HEAD_DIM = EMBEDDING_DIMENSION / NUM_HEADS;
+constexpr int MAX_SEQ_LEN = 1024;
 constexpr float EPSILON = 1e-5f;
 constexpr float PI = 3.14159265358979323846f;
+std::mt19937 rng(std::random_device{}());
 
 struct TransformerInput{
     // for attention
@@ -64,7 +70,7 @@ struct weights{
             if(maxCount>0){
                 while(stream >> input){
                     vec.push_back(input);
-                    if(vec.size() >= maxCount) {
+                    if(vec.size() >= static_cast<size_t>(maxCount)) {
                         break;
                     }
                 }
@@ -138,6 +144,10 @@ struct weights{
 
 };
 
+struct KVCache {
+    tensor keys;
+    tensor values;
+};
 
 float gelu(float x) {
     return 0.5f * x * (1 + std::tanh(std::sqrt(2 / PI) * (x + 0.044715f * std::pow(x, 3))));
@@ -149,6 +159,22 @@ map<pair<string,string>,int> merges;
 
 string byteToSymbol[256];
 int codepointToByte[512];
+vector<KVCache> cache(NUM_LAYERS);
+
+void initKVCache() {
+    const int layerCacheSize = NUM_HEADS * MAX_SEQ_LEN * HEAD_DIM;
+    for (auto& layer : cache) {
+        layer.keys.assign(layerCacheSize, 0.0f);
+        layer.values.assign(layerCacheSize, 0.0f);
+    }
+}
+
+void resetKVCache() {
+    for (auto& layer : cache) {
+        std::fill(layer.keys.begin(), layer.keys.end(), 0.0f);
+        std::fill(layer.values.begin(), layer.values.end(), 0.0f);
+    }
+}
 
 string encodeCodepoint(int cp) {
     string out;
@@ -317,15 +343,33 @@ tensor addVectors(std::span<const float> a, std::span<const float> b) {
     return result;
 }
 
-tensor matMul(span<const float> a,int an,int am,span<const float> b,int bn,int bm){ 
-    assert(am==bn);
+tensor matMul(span<const float> a, int an, int am, span<const float> b, int bn, int bm) {
+    assert(am == bn);
 
-    vector<float> result(an*bm,0);
+    constexpr int BI = 32;
+    constexpr int BK = 64;
+    constexpr int BJ = 64;
 
-    for(int i=0;i<an;i++){
-        for(int j=0;j<bm;j++){
-            for(int k=0;k<bn;k++){
-                result[i*bm+j]+=a[i*am+k]*b[k*bm+j];
+    vector<float> result(an * bm, 0.0f);
+
+    for (int ii = 0; ii < an; ii += BI) {
+        const int iEnd = std::min(ii + BI, an);
+        for (int kk = 0; kk < bn; kk += BK) {
+            const int kEnd = std::min(kk + BK, bn);
+            for (int jj = 0; jj < bm; jj += BJ) {
+                const int jEnd = std::min(jj + BJ, bm);
+
+                for (int i = ii; i < iEnd; i++) {
+                    float* cRow = result.data() + i * bm;
+                    const float* aRow = a.data() + i * am;
+                    for (int k = kk; k < kEnd; k++) {
+                        const float a_ik = aRow[k];
+                        const float* bRow = b.data() + k * bm;
+                        for (int j = jj; j < jEnd; j++) {
+                            cRow[j] += a_ik * bRow[j];
+                        }
+                    }
+                }
             }
         }
     }
@@ -370,18 +414,26 @@ tensor layerNorm(span<const float> ogEmbeddings,span<const float> weights,span<c
     return output;
 }
 
-tensor forwardPass(span<const float> weights,span<const float> bias,span<const float> inputs,bool applyGelu=false){
-    int nIn=inputs.size();
-    int nOut=bias.size();
-    tensor output(bias.begin(),bias.end());
+tensor forwardPass(span<const float> weights, span<const float> bias, span<const float> inputs, bool applyGelu = false) {
+    const int nIn = static_cast<int>(inputs.size());
+    const int nOut = static_cast<int>(bias.size());
+    tensor output(bias.begin(), bias.end());
 
-    for(int out=0;out<nOut;out++){
-        for(int in=0;in<nIn;in++){
-            output[out]+=inputs[in]*weights[in*nOut+out];
+    constexpr int BJ = 64;
+    for (int jj = 0; jj < nOut; jj += BJ) {
+        const int jEnd = std::min(jj + BJ, nOut);
+        for (int in = 0; in < nIn; in++) {
+            const float x = inputs[in];
+            const float* weightRow = weights.data() + in * nOut;
+            for (int out = jj; out < jEnd; out++) {
+                output[out] += x * weightRow[out];
+            }
         }
+    }
 
-        if(applyGelu){
-            output[out]=gelu(output[out]);
+    if (applyGelu) {
+        for (int out = 0; out < nOut; out++) {
+            output[out] = gelu(output[out]);
         }
     }
     return output;
@@ -405,64 +457,95 @@ tensor softmax(span<const float> input){
     return output;
 }
 
-tensor attention(span<const float> embeddings,int numTokens,int embedDim,int headDim,int head,span<const float> qWeights,span<const float> kWeights,span<const float> vWeights,span<const float> qBias,span<const float> kBias,span<const float> vBias) {
+tensor attention(span<const float> embeddings, int numTokens, int startPos, int embedDim, int headDim, int layerIndex, int head, span<const float> qWeights, span<const float> kWeights, span<const float> vWeights, span<const float> qBias, span<const float> kBias, span<const float> vBias, bool useCache = true) {
 
-    tensor qProjections(numTokens*headDim);
-    tensor kProjections(numTokens*headDim);
-    tensor vProjections(numTokens*headDim);
+    const int totalTokens = startPos + numTokens;
+    assert(totalTokens <= MAX_SEQ_LEN);
+    assert(useCache || startPos == 0);
 
-    for(int t=0;t<numTokens;t++){
-        auto tokenEmb=embeddings.subspan(t*embedDim,embedDim);
+    tensor qProjections(numTokens * headDim);
+    tensor localKeys, localValues;
+    if (!useCache) {
+        localKeys.resize(numTokens * headDim);
+        localValues.resize(numTokens * headDim);
+    }
 
-        for(int d=0;d<headDim;d++){
-            int out=head*headDim+d;
-            float qValue=qBias[out];
-            float kValue=kBias[out];
-            float vValue=vBias[out];
-            for(int in=0;in<embedDim;in++){
-                qValue+=tokenEmb[in]*qWeights[in*embedDim+out];
-                kValue+=tokenEmb[in]*kWeights[in*embedDim+out];
-                vValue+=tokenEmb[in]*vWeights[in*embedDim+out];
+    for (int t = 0; t < numTokens; t++) {
+        auto tokenEmb = embeddings.subspan(t * embedDim, embedDim);
+        const int pos = startPos + t;
+        const int headBase = head * headDim;
+
+        float* qOut = qProjections.data() + t * headDim;
+        float* kOut = useCache
+            ? (cache[layerIndex].keys.data() + (head * MAX_SEQ_LEN + pos) * headDim)
+            : (localKeys.data() + t * headDim);
+        float* vOut = useCache
+            ? (cache[layerIndex].values.data() + (head * MAX_SEQ_LEN + pos) * headDim)
+            : (localValues.data() + t * headDim);
+
+        for (int d = 0; d < headDim; d++) {
+            qOut[d] = qBias[headBase + d];
+            kOut[d] = kBias[headBase + d];
+            vOut[d] = vBias[headBase + d];
+        }
+
+        for (int in = 0; in < embedDim; in++) {
+            const float x = tokenEmb[in];
+            const float* qRow = qWeights.data() + in * embedDim + headBase;
+            const float* kRow = kWeights.data() + in * embedDim + headBase;
+            const float* vRow = vWeights.data() + in * embedDim + headBase;
+            for (int d = 0; d < headDim; d++) {
+                qOut[d] += x * qRow[d];
+                kOut[d] += x * kRow[d];
+                vOut[d] += x * vRow[d];
             }
-            qProjections[t*headDim+d]=qValue;
-            kProjections[t*headDim+d]=kValue;
-            vProjections[t*headDim+d]=vValue;
         }
     }
 
-    auto kTranspose=transpose(kProjections,numTokens,headDim);
-    auto scores=matMul(qProjections,numTokens,headDim,kTranspose,headDim,numTokens);
+    const int headOffset = head * MAX_SEQ_LEN * headDim;
+    span<const float> cachedKeys = useCache
+        ? span<const float>(cache[layerIndex].keys.data() + headOffset, totalTokens * headDim)
+        : span<const float>(localKeys);
+    span<const float> cachedValues = useCache
+        ? span<const float>(cache[layerIndex].values.data() + headOffset, totalTokens * headDim)
+        : span<const float>(localValues);
 
-    float scale=std::sqrt(static_cast<float>(headDim));
-    for(auto &i:scores) i/=scale;
+    tensor scores(numTokens * totalTokens);
+    const float scale = std::sqrt(static_cast<float>(headDim));
 
-    for(int i=0;i<numTokens;i++){
-        for(int j=i+1;j<numTokens;j++){
-            scores[i*numTokens+j]=-std::numeric_limits<float>::infinity();
+    for (int i = 0; i < numTokens; i++) {
+        auto qRow = span<const float>(qProjections).subspan(i * headDim, headDim);
+        const int qPos = startPos + i;
+        for (int j = 0; j <= qPos; j++) {
+            auto kRow = cachedKeys.subspan(j * headDim, headDim);
+            scores[i * totalTokens + j] = dotproduct(qRow, kRow) / scale;
+        }
+        for (int j = qPos + 1; j < totalTokens; j++) {
+            scores[i * totalTokens + j] = -std::numeric_limits<float>::infinity();
         }
     }
 
     for (int i = 0; i < numTokens; i++) {
-        auto row = span<const float>(scores).subspan(i * numTokens, numTokens);
+        auto row = span<const float>(scores).subspan(i * totalTokens, totalTokens);
         auto softrow = softmax(row);
-        for (int j = 0; j < numTokens; j++)
-            scores[i * numTokens + j] = softrow[j];
+        for (int j = 0; j < totalTokens; j++)
+            scores[i * totalTokens + j] = softrow[j];
     }
 
-    return matMul(scores, numTokens, numTokens, vProjections, numTokens, headDim);
+    return matMul(scores, numTokens, totalTokens, cachedValues, totalTokens, headDim);
 }
 
-tensor multiHeadAttention( int numTokens, int embedDim, int heads, int headDim,
+tensor multiHeadAttention(int numTokens, int startPos, int embedDim, int heads, int headDim, int layerIndex,
     std::span<const float> embeddings, std::span<const float> qWeights,
     std::span<const float> kWeights, std::span<const float> vWeights,
     std::span<const float> qBiases, std::span<const float> kBiases,
     std::span<const float> vBiases, std::span<const float> oWeights,
-    std::span<const float> oBiases) {
+    std::span<const float> oBiases, bool useCache = true) {
     
     tensor concat(numTokens * embedDim, 0.0f);
 
     for (int h = 0; h < heads; h++) {
-        auto headOut =attention(embeddings, numTokens, embedDim, headDim, h, qWeights, kWeights, vWeights, qBiases, kBiases, vBiases);
+        auto headOut = attention(embeddings, numTokens, startPos, embedDim, headDim, layerIndex, h, qWeights, kWeights, vWeights, qBiases, kBiases, vBiases, useCache);
         for (int i = 0; i < numTokens; i++)
             for (int j = 0; j < headDim; j++)
                 concat[i * embedDim + h * headDim + j] = headOut[i * headDim + j];
@@ -477,22 +560,32 @@ tensor multiHeadAttention( int numTokens, int embedDim, int heads, int headDim,
     return projected;
 }
 
-tensor mlp(int numTokens,int dimension,span<const float> embeddings,span<const float> l1weights,span<const float> l1bias,span<const float> l2weights,span<const float> l2bias){
-    tensor result(numTokens*dimension);
+tensor mlp(int numTokens, int dimension, span<const float> embeddings, span<const float> l1weights, span<const float> l1bias, span<const float> l2weights, span<const float> l2bias) {
+    if (numTokens == 1) {
+        auto hiddenOut = forwardPass(l1weights, l1bias, embeddings, true);
+        return forwardPass(l2weights, l2bias, hiddenOut);
+    }
 
-    for(int i=0;i<numTokens;i++){
-        auto tokenEmb=embeddings.subspan(i*dimension,dimension);
-        auto hiddenOut=forwardPass(l1weights,l1bias,tokenEmb,true);
-        auto out=forwardPass(l2weights,l2bias,hiddenOut);
+    const int hiddenDim = static_cast<int>(l1bias.size());
+    tensor hidden = matMul(embeddings, numTokens, dimension, l1weights, dimension, hiddenDim);
+    for (int i = 0; i < numTokens; i++) {
+        float* row = hidden.data() + i * hiddenDim;
+        for (int j = 0; j < hiddenDim; j++) {
+            row[j] = gelu(row[j] + l1bias[j]);
+        }
+    }
 
-        for(int j=0;j<dimension;j++){
-            result[i*dimension+j]=out[j];
+    tensor result = matMul(hidden, numTokens, hiddenDim, l2weights, hiddenDim, dimension);
+    for (int i = 0; i < numTokens; i++) {
+        float* row = result.data() + i * dimension;
+        for (int j = 0; j < dimension; j++) {
+            row[j] += l2bias[j];
         }
     }
     return result;
 }
 
-tensor transformer(const TransformerInput &input, int numTokens,const tensor &embeddings) {
+tensor transformer(const TransformerInput &input, int layerIndex, int numTokens, int startPos, const tensor &embeddings, bool useCache = true) {
     tensor normedAttn(numTokens * EMBEDDING_DIMENSION);
     for (int i = 0; i < numTokens; i++) {
         auto tokenEmbedding =std::span<const float>(embeddings).subspan(i * EMBEDDING_DIMENSION, EMBEDDING_DIMENSION);
@@ -502,9 +595,9 @@ tensor transformer(const TransformerInput &input, int numTokens,const tensor &em
     }
 
     auto attentionResult = multiHeadAttention(
-    numTokens, EMBEDDING_DIMENSION, NUM_HEADS, HEAD_DIM, normedAttn,
+    numTokens, startPos, EMBEDDING_DIMENSION, NUM_HEADS, HEAD_DIM, layerIndex, normedAttn,
     input.qWeights, input.kWeights, input.vWeights, input.qBias,
-    input.kBias, input.vBias, input.oWeights, input.oBiases);
+    input.kBias, input.vBias, input.oWeights, input.oBiases, useCache);
 
     tensor residual1 = addVectors(embeddings, attentionResult);
 
@@ -521,10 +614,10 @@ tensor transformer(const TransformerInput &input, int numTokens,const tensor &em
     return addVectors(residual1, mlpResult);
 }
 
-int GPT(const weights &model, int numTokens, const tensor &embeddings){
+tensor GPT(const weights &model, int numTokens, int startPos, const tensor &embeddings, bool useCache = true){
     tensor hidden = embeddings;
-    for (const auto &layer : model.transformerWeights) {
-        hidden = transformer(layer, numTokens, hidden);
+    for (int layerIdx = 0; layerIdx < static_cast<int>(model.transformerWeights.size()); layerIdx++) {
+        hidden = transformer(model.transformerWeights[layerIdx], layerIdx, numTokens, startPos, hidden, useCache);
     }
 
     auto last = span<const float>(hidden).subspan((numTokens - 1) * EMBEDDING_DIMENSION, EMBEDDING_DIMENSION);
@@ -540,16 +633,16 @@ int GPT(const weights &model, int numTokens, const tensor &embeddings){
         logits[token] = sum;
     }
 
-    auto probs = softmax(logits);
-    return std::max_element(probs.begin(), probs.end()) - probs.begin();
+    return logits;
 }
 
-tensor getTokenEmbeddings(const weights& model, const vector<int>& tokenIds) {
-    const int numTokens = tokenIds.size();
+tensor getTokenEmbeddings(const weights& model, span<const int> tokenIds, int startPos) {
+    const int numTokens = static_cast<int>(tokenIds.size());
+    assert(startPos + numTokens <= MAX_SEQ_LEN);
     tensor embeddings(numTokens * EMBEDDING_DIMENSION);
     for (int t = 0; t < numTokens; t++) {
         const float* token = &model.embeddingWeights[tokenIds[t] * EMBEDDING_DIMENSION];
-        const float* position = &model.positionEmbeddingWeights[t * EMBEDDING_DIMENSION];
+        const float* position = &model.positionEmbeddingWeights[(startPos + t) * EMBEDDING_DIMENSION];
         for (int dim = 0; dim < EMBEDDING_DIMENSION; dim++) {
             embeddings[t * EMBEDDING_DIMENSION + dim] = token[dim] + position[dim];
         }
@@ -557,9 +650,64 @@ tensor getTokenEmbeddings(const weights& model, const vector<int>& tokenIds) {
     return embeddings;
 }
 
-int main() {
+int topKSampling(const tensor& logits,int k,float temperature) {
+    if (temperature <= 0.0f)
+        throw std::invalid_argument("Temperature must be positive");
+
+    int vocabSize = logits.size();
+
+    if (k <= 0 || k > vocabSize)
+        throw std::invalid_argument("Invalid K");
+
+    // Step 1: Apply temperature
+    tensor scaledLogits = logits;
+
+    for (float& x : scaledLogits)
+        x /= temperature;
+
+    // Step 2: Find indices of the K largest logits
+    vector<int> indices(vocabSize);
+
+    for (int i = 0; i < vocabSize; i++)
+        indices[i] = i;
+
+    std::partial_sort(indices.begin(), indices.begin() + k, indices.end(), [&](int a, int b) {
+        return scaledLogits[a] > scaledLogits[b];
+    });
+
+    // Step 3: Extract only the Top-K logits
+    tensor topKLogits(k);
+
+    for (int i = 0; i < k; i++)
+        topKLogits[i] = scaledLogits[indices[i]];
+
+    // Step 4: Apply softmax to Top-K logits
+    tensor probs = softmax(topKLogits);
+
+    // Step 5: Sample from the probability distribution
+    std::discrete_distribution<int> dist(probs.begin(), probs.end());
+
+    int selectedIndex = dist(rng);
+
+    // Return the original vocabulary token ID
+    return indices[selectedIndex];
+}
+
+#include "include/tests.hpp"
+#include "include/benchmark.hpp"
+
+int main(int argc, char** argv) {
     loadvocab();
     weights model;
+    initKVCache();
+
+    if (argc > 1 && string(argv[1]) == "--test") {
+        return runKVCacheEquivalenceTests(model) ? 0 : 1;
+    }
+    if (argc > 1 && string(argv[1]) == "--bench") {
+        runBenchmark(model);
+        return 0;
+    }
 
     std::cout << "type a query, then the token limit. Example: hello 200\n";
     std::cout << "press Enter on an empty line to stop.\n";
@@ -598,16 +746,56 @@ int main() {
             std::cerr << "prompt produced no tokens\n";
             continue;
         }
-
-        std::cout << prompt;
-        for (int step = 0; step < newTokens; step++) {
-            if (static_cast<int>(tokens.size()) >= 1024) break;
-            tensor embeddings = getTokenEmbeddings(model, tokens);
-            int next = GPT(model, static_cast<int>(tokens.size()), embeddings);
-            tokens.push_back(next);
-            std::cout << gettokenfromTokenId(next) << std::flush;
-            if (next == eos) break;
+        if (static_cast<int>(tokens.size()) >= MAX_SEQ_LEN) {
+            std::cerr << "prompt exceeds max context length (" << MAX_SEQ_LEN << ")\n";
+            continue;
         }
-        std::cout << "\n";
+
+        resetKVCache();
+        std::cout << prompt;
+
+        using Clock = std::chrono::steady_clock;
+        auto genStart = Clock::now();
+
+        // Prefill: process the entire prompt in one pass to populate KV cache
+        int promptLen = static_cast<int>(tokens.size());
+        tensor embeddings = getTokenEmbeddings(model, tokens, 0);
+        tensor logits = GPT(model, promptLen, 0, embeddings);
+        int next = topKSampling(logits, 50, 0.8f);
+        tokens.push_back(next);
+        int generatedTokens = 1;
+        int decodeTokens = 0;
+
+        auto decodeStart = Clock::now();
+        if (next != eos) {
+            std::cout << gettokenfromTokenId(next) << std::flush;
+
+            // Decode: process one newly generated token at a time using cached K/V
+            for (int step = 1; step < newTokens; step++) {
+                if (static_cast<int>(tokens.size()) >= MAX_SEQ_LEN) break;
+                int startPos = static_cast<int>(tokens.size()) - 1;
+                tensor stepEmb = getTokenEmbeddings(model, span<const int>(&next, 1), startPos);
+                tensor stepLogits = GPT(model, 1, startPos, stepEmb);
+                next = topKSampling(stepLogits, 50, 0.8f);
+                tokens.push_back(next);
+                generatedTokens++;
+                decodeTokens++;
+                if (next == eos) break;
+                std::cout << gettokenfromTokenId(next) << std::flush;
+            }
+        }
+        auto genEnd = Clock::now();
+
+        double prefillSec = std::chrono::duration<double>(decodeStart - genStart).count();
+        double totalSec = std::chrono::duration<double>(genEnd - genStart).count();
+        double decodeSec = std::chrono::duration<double>(genEnd - decodeStart).count();
+        double totalTokPerSec = totalSec > 0.0 ? generatedTokens / totalSec : 0.0;
+        std::cout << "\n[prefill: " << std::fixed << std::setprecision(2) << prefillSec
+                  << "s (" << promptLen << " tok)";
+        if (decodeTokens > 0 && decodeSec > 0.0) {
+            std::cout << " | decode: " << (decodeTokens / decodeSec) << " tok/s ("
+                      << decodeTokens << " tok in " << decodeSec << "s)";
+        }
+        std::cout << " | total: " << totalTokPerSec << " tok/s]\n";
     }
 }
